@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codebase-intelligence-rag"
+version = "0.1.0"
+description = "Local-first codebase intelligence and retrieval-augmented generation"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Codebase Intelligence RAG Team" }
+]
+dependencies = [
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "httpx>=0.25.0",
+]
+advanced-parsers = [
+    "tree-sitter>=0.22.0",
+    "tree-sitter-python>=0.20.0",
+]
+retrieval = [
+    "sentence-transformers>=2.2.0",
+    "rank-bm25>=0.2.2",
+    "chromadb>=0.4.0",
+]
+api = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]

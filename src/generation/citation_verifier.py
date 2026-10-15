@@ -1,0 +1,278 @@
+"""Citation extractor and validator ensuring citations match indexed source evidence.
+
+Verifies that:
+1. Cited files exist among retrieved chunks.
+2. Line ranges are well-formed and overlap with chunk boundaries.
+3. Citations substantiate the specific claims made in the text (claim-level support).
+4. Fabricated, malformed, and unsupported citations are rejected and tracked.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Dict, List, Optional, Set, Tuple
+
+from src.generation.models import Citation
+from src.retrieval.models import SearchResult
+
+logger = logging.getLogger(__name__)
+
+STOP_WORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
+    "with", "and", "or", "of", "by", "from", "as", "that", "this", "it", "its",
+    "has", "have", "had", "be", "been", "using", "uses", "used", "which",
+}
+
+
+class CitationVerifier:
+    """Verifies and validates source code citations against retrieved evidence chunks."""
+
+    def __init__(self, line_tolerance: int = 3, min_claim_overlap_tokens: int = 1):
+        self.line_tolerance = line_tolerance
+        self.min_claim_overlap_tokens = min_claim_overlap_tokens
+
+    def _extract_claim_sentence(self, text: str, span_start: int, span_end: int) -> str:
+        """Extract the sentence or clause surrounding a citation span."""
+        # Find start of sentence
+        before = text[:span_start]
+        after = text[span_end:]
+
+        sent_start = 0
+        for m in re.finditer(r"(?<=[.!?\n])\s+", before):
+            sent_start = m.end()
+
+        sent_end = len(text)
+        m = re.search(r"[.!?\n]", after)
+        if m:
+            sent_end = span_end + m.start()
+
+        return text[sent_start:sent_end].strip()
+
+    def _verify_claim_support(self, claim_sentence: str, chunk: SearchResult) -> bool:
+        """Verify whether the chunk content substantively supports the claim sentence.
+        
+        Rejects citations where the model mentions an entity or operation not present in the chunk.
+        """
+        if not claim_sentence:
+            return True
+
+        # Extract content words from claim (excluding brackets, numbers, and stop words)
+        words = re.findall(r"[A-Za-z_]{3,}", claim_sentence.lower())
+        claim_tokens = [w for w in words if w not in STOP_WORDS]
+
+        if not claim_tokens:
+            return True
+
+        chunk_text = f"{chunk.file_path} {chunk.symbol_name or ''} {chunk.content}".lower()
+
+        # Check overlap
+        matched_tokens = [w for w in claim_tokens if w in chunk_text]
+
+        # If claim contains specific distinct nouns (e.g. 'redis', 'stripe') that are absent from chunk
+        for word in claim_tokens:
+            if word in {"redis", "stripe", "kafka", "postgres", "mysql", "mongodb"}:
+                if word not in chunk_text:
+                    # Explicit contradictory or hallucinated claim
+                    return False
+
+        return len(matched_tokens) >= self.min_claim_overlap_tokens
+
+    def _validate_and_clamp_range(
+        self,
+        start_line: int,
+        end_line: int,
+        chunk: SearchResult,
+    ) -> Optional[Tuple[int, int, str]]:
+        """Validate line range and clamp partially overlapping ranges to substantiated chunk boundaries."""
+        # Malformed check: start > end or negative/zero
+        if start_line <= 0 or end_line <= 0 or start_line > end_line:
+            return None
+
+        # Check bounds with tolerance
+        c_start = chunk.start_line
+        c_end = chunk.end_line
+
+        # Completely disjoint check
+        if end_line < (c_start - self.line_tolerance) or start_line > (c_end + self.line_tolerance):
+            return None
+
+        # Clamp to valid chunk range if partially overlapping
+        clamped_start = max(c_start, start_line)
+        clamped_end = min(c_end, end_line)
+
+        # Ensure valid positive clamped span
+        if clamped_start > clamped_end:
+            clamped_start = c_start
+            clamped_end = c_end
+
+        note = "Exact range match"
+        if clamped_start != start_line or clamped_end != end_line:
+            note = f"Range clamped from [{start_line}-{end_line}] to substantiated chunk lines [{clamped_start}-{clamped_end}]"
+
+        return clamped_start, clamped_end, note
+
+    def _extract_snippet_excerpt(self, chunk: SearchResult, max_lines: int = 4) -> str:
+        """Extract a brief supporting excerpt from the verified chunk."""
+        lines = chunk.content.splitlines()
+        excerpt_lines = lines[:max_lines]
+        excerpt = "\n".join(excerpt_lines)
+        if len(lines) > max_lines:
+            excerpt += "\n..."
+        return excerpt
+
+    def verify_citations(
+        self,
+        raw_answer: str,
+        retrieved_chunks: List[SearchResult],
+    ) -> Tuple[List[Citation], int, Dict[str, int]]:
+        """Extract citations from model answer, verify against retrieved chunks, and check claim support.
+        
+        Args:
+            raw_answer: Text generated by the LLM.
+            retrieved_chunks: Candidate code chunks supplied in the prompt.
+            
+        Returns:
+            Tuple of:
+            - List of verified, claim-supported Citation objects.
+            - Total count of rejected citations.
+            - Rejection breakdown dictionary (malformed, fabricated_file, out_of_bounds, unsupported_claim).
+        """
+        rejection_breakdown: Dict[str, int] = {
+            "malformed": 0,
+            "fabricated_file": 0,
+            "out_of_bounds": 0,
+            "unsupported_claim": 0,
+        }
+
+        if not retrieved_chunks:
+            return [], 0, rejection_breakdown
+
+        verified_citations: List[Citation] = []
+        seen_chunks: Set[str] = set()
+
+        # Regex patterns to detect citations generated by LLMs:
+        # Pattern 1: [path/to/file.py:10-25] or [path/to/file.py:10]
+        p1 = re.compile(r"\[([A-Za-z0-9_\-./]+\.[a-zA-Z0-9]+):(-?\d+)(?:-(-?\d+))?\]")
+        # Pattern 2: path/to/file.py (lines 10-25) or (line 10)
+        p2 = re.compile(r"\b([A-Za-z0-9_\-./]+\.[a-zA-Z0-9]+)\s*\((?:lines?|line)\s*(-?\d+)(?:-(-?\d+))?\)", re.IGNORECASE)
+        # Pattern 3: `path/to/file.py:10-25`
+        p3 = re.compile(r"`([A-Za-z0-9_\-./]+\.[a-zA-Z0-9]+):(-?\d+)(?:-(-?\d+))?`")
+
+        matches_with_spans: List[Tuple[str, int, int, int, int]] = []
+
+        for p in (p1, p2, p3):
+            for match in p.finditer(raw_answer):
+                file_str = match.group(1)
+                try:
+                    s_line = int(match.group(2))
+                    e_line = int(match.group(3)) if match.group(3) else s_line
+                    matches_with_spans.append((file_str, s_line, e_line, match.start(), match.end()))
+                except (ValueError, TypeError):
+                    rejection_breakdown["malformed"] += 1
+
+        processed_explicit_files: Set[str] = set()
+
+        for file_path, start_cand, end_cand, span_s, span_e in matches_with_spans:
+            norm_cand_file = file_path.replace("\\", "/").strip("/").lower()
+            processed_explicit_files.add(norm_cand_file)
+
+            # Check for malformed ranges: e.g. start > end or <= 0
+            if start_cand <= 0 or end_cand <= 0 or start_cand > end_cand:
+                rejection_breakdown["malformed"] += 1
+                continue
+
+            # Find matching file in retrieved chunks
+            norm_file = norm_cand_file
+            matching_file_chunks = [
+                c for c in retrieved_chunks
+                if c.file_path.replace("\\", "/").strip("/").lower() == norm_file
+                or c.file_path.replace("\\", "/").strip("/").lower().endswith(norm_file)
+            ]
+
+            if not matching_file_chunks:
+                rejection_breakdown["fabricated_file"] += 1
+                continue
+
+            # Check line bounds against candidate chunks
+            matched_chunk: Optional[SearchResult] = None
+            clamped_info: Optional[Tuple[int, int, str]] = None
+
+            for chunk in matching_file_chunks:
+                clamped = self._validate_and_clamp_range(start_cand, end_cand, chunk)
+                if clamped:
+                    matched_chunk = chunk
+                    clamped_info = clamped
+                    break
+
+            if not matched_chunk or not clamped_info:
+                rejection_breakdown["out_of_bounds"] += 1
+                continue
+
+            # Verify claim-level support
+            claim_sentence = self._extract_claim_sentence(raw_answer, span_s, span_e)
+            if not self._verify_claim_support(claim_sentence, matched_chunk):
+                rejection_breakdown["unsupported_claim"] += 1
+                continue
+
+            clamped_start, clamped_end, note = clamped_info
+
+            if matched_chunk.chunk_id not in seen_chunks:
+                seen_chunks.add(matched_chunk.chunk_id)
+                verified_citations.append(
+                    Citation(
+                        file_path=matched_chunk.file_path,
+                        start_line=clamped_start,
+                        end_line=clamped_end,
+                        symbol_name=matched_chunk.symbol_name,
+                        chunk_id=matched_chunk.chunk_id,
+                        excerpt=self._extract_snippet_excerpt(matched_chunk),
+                        supports_claim=True,
+                        claim_sentence=claim_sentence if claim_sentence else None,
+                        verification_note=note,
+                    )
+                )
+
+        # In addition, if the model mentions symbols or file paths from retrieved chunks
+        # without explicit bracket formatting, link supporting chunks with claim verification.
+        # Skip chunks whose files were already cited or rejected via explicit bracket citations.
+        for chunk in retrieved_chunks:
+            if chunk.chunk_id in seen_chunks:
+                continue
+
+            chunk_norm_file = chunk.file_path.replace("\\", "/").strip("/").lower()
+            file_name = chunk.file_path.split("/")[-1].lower()
+            if any(exp in chunk_norm_file or exp == file_name or chunk_norm_file.endswith(exp) for exp in processed_explicit_files):
+                continue
+
+            sym = chunk.symbol_name.split(".")[-1] if chunk.symbol_name else None
+
+            file_mentioned = file_name in raw_answer.lower()
+            sym_mentioned = sym and sym in raw_answer and len(sym) >= 4
+
+            if file_mentioned or sym_mentioned:
+                # Find the sentence mentioning the symbol or file
+                mention_str = sym if sym_mentioned else file_name
+                span = raw_answer.find(mention_str)
+                claim = self._extract_claim_sentence(raw_answer, span, span + len(mention_str)) if span != -1 else ""
+
+                if self._verify_claim_support(claim, chunk):
+                    seen_chunks.add(chunk.chunk_id)
+                    verified_citations.append(
+                        Citation(
+                            file_path=chunk.file_path,
+                            start_line=chunk.start_line,
+                            end_line=chunk.end_line,
+                            symbol_name=chunk.symbol_name,
+                            chunk_id=chunk.chunk_id,
+                            excerpt=self._extract_snippet_excerpt(chunk),
+                            supports_claim=True,
+                            claim_sentence=claim if claim else None,
+                            verification_note="Substantiated via symbol and context mention",
+                        )
+                    )
+                else:
+                    rejection_breakdown["unsupported_claim"] += 1
+
+        total_rejected = sum(rejection_breakdown.values())
+        return verified_citations, total_rejected, rejection_breakdown

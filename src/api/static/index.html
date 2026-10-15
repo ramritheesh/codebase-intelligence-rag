@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Codebase Intelligence RAG</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="16 18 22 12 16 6"></polyline>
+            <polyline points="8 6 2 12 8 18"></polyline>
+          </svg>
+        </div>
+        <div>
+          <h1>Codebase Intelligence RAG</h1>
+          <p class="tagline">Local-first AST Ingestion, Hybrid Retrieval & Grounded Q&A with Verified Citations</p>
+        </div>
+      </div>
+
+      <div class="health-badges" id="health-badges">
+        <span class="badge badge-loading" id="badge-ollama">Ollama: Checking...</span>
+        <span class="badge badge-loading" id="badge-db">DB: Checking...</span>
+        <span class="badge badge-loading" id="badge-embedder">Embedder: MiniLM</span>
+        <button id="btn-refresh-health" class="btn-icon" title="Refresh Health">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 4v6h-6"></path>
+            <path d="M1 20v-6h6"></path>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Indexing Section -->
+    <section class="card index-card">
+      <div class="card-header">
+        <h2>Repository Ingestion & Indexing</h2>
+        <span class="repo-status" id="repo-status-label">No repository indexed</span>
+      </div>
+      <div class="card-body">
+        <div class="input-row">
+          <input 
+            type="text" 
+            id="repo-path-input" 
+            placeholder="Enter local repository path (e.g., tests/fixtures/benchmark_repo)"
+            value=""
+          >
+          <button id="btn-index" class="btn btn-primary">
+            <span class="btn-text">Index Repository</span>
+            <span class="spinner" id="index-spinner" style="display: none;"></span>
+          </button>
+        </div>
+        <div class="index-meta" id="index-meta-details" style="display: none;">
+          <div class="stat-pill"><strong id="stat-files">0</strong> files indexed</div>
+          <div class="stat-pill"><strong id="stat-chunks">0</strong> syntactic chunks</div>
+          <div class="stat-pill"><strong id="stat-time">0.0s</strong> scan duration</div>
+          <div class="stat-pill" id="stat-languages">Languages: None</div>
+        </div>
+        <div id="index-message" class="alert-message" style="display: none;"></div>
+      </div>
+    </section>
+
+    <!-- Main Navigation Tabs -->
+    <div class="tabs-nav">
+      <button class="tab-btn active" data-tab="ask-tab">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10"></circle>
+          <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+          <line x1="12" y1="17" x2="12.01" y2="17"></line>
+        </svg>
+        Grounded Q&A (Local LLM)
+      </button>
+      <button class="tab-btn" data-tab="search-tab">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        Hybrid Code Search
+      </button>
+    </div>
+
+    <!-- TAB 1: Grounded Q&A -->
+    <div id="ask-tab" class="tab-content active">
+      <section class="card">
+        <div class="card-body">
+          <div class="ask-controls">
+            <textarea 
+              id="ask-input" 
+              rows="3" 
+              placeholder="Ask a question about the repository (e.g. 'How does token validation work?' or 'Where is the ingestion pipeline defined?')"
+            ></textarea>
+            <div class="controls-bar">
+              <div class="control-group">
+                <label for="ask-top-k">Evidence Chunks (Top-K):</label>
+                <select id="ask-top-k">
+                  <option value="3">3 Chunks</option>
+                  <option value="4" selected>4 Chunks (Recommended)</option>
+                  <option value="6">6 Chunks</option>
+                  <option value="8">8 Chunks</option>
+                </select>
+              </div>
+              <button id="btn-ask" class="btn btn-primary">
+                <span class="btn-text">Generate Answer</span>
+                <span class="spinner" id="ask-spinner" style="display: none;"></span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Answer Presentation Container -->
+          <div id="answer-container" style="display: none;">
+            <div class="answer-card">
+              <div class="answer-header">
+                <div class="status-wrap">
+                  <span class="status-indicator" id="answer-status-pill">ANSWERED</span>
+                  <span class="meta-tag" id="answer-model-tag">qwen2.5:0.5b</span>
+                  <span class="meta-tag" id="answer-latency-tag">0.0s</span>
+                </div>
+                <button id="btn-copy-answer" class="btn-secondary btn-sm" title="Copy Answer">
+                  Copy Answer
+                </button>
+              </div>
+
+              <!-- Factual Accuracy Notice -->
+              <div class="accuracy-disclaimer">
+                <strong>⚠️ Verification Notice:</strong> Automated verification confirms that cited files and line ranges match indexed code chunks and support the claims. This confirms syntactic and claim grounding, but does not constitute automated proof of semantic truth. Always review critical application logic.
+              </div>
+
+              <!-- Answer Markdown/Body -->
+              <div class="answer-body" id="answer-text"></div>
+
+              <!-- Abstention Explanation -->
+              <div id="abstention-box" class="abstention-box" style="display: none;">
+                <h4>Deterministic Abstention Reason</h4>
+                <p id="abstention-text"></p>
+              </div>
+
+              <!-- Verified Citations Section -->
+              <div class="citations-section" id="citations-section">
+                <div class="section-title">
+                  <h3>Verified Code Citations (<span id="citation-count">0</span>)</h3>
+                  <span class="badge badge-success" id="citation-verified-badge">All Citations Verified</span>
+                </div>
+                <div id="citations-list" class="citations-list"></div>
+              </div>
+
+              <!-- Retrieved Evidence Accordion -->
+              <details class="evidence-accordion" id="evidence-drawer">
+                <summary>Inspect Raw Retrieved Evidence (<span id="evidence-count">0</span> chunks)</summary>
+                <div id="evidence-list" class="evidence-list"></div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: Hybrid Search -->
+    <div id="search-tab" class="tab-content">
+      <section class="card">
+        <div class="card-body">
+          <div class="search-bar-row">
+            <input 
+              type="text" 
+              id="search-input" 
+              placeholder="Search code symbols, natural language concepts, or class definitions..."
+            >
+            <select id="search-mode">
+              <option value="hybrid" selected>Hybrid (FTS5 + MiniLM RRF)</option>
+              <option value="keyword">Keyword (FTS5 BM25)</option>
+              <option value="vector">Vector (MiniLM Dense)</option>
+            </select>
+            <select id="search-top-k">
+              <option value="5" selected>Top 5</option>
+              <option value="10">Top 10</option>
+              <option value="20">Top 20</option>
+            </select>
+            <button id="btn-search" class="btn btn-primary">
+              <span class="btn-text">Search</span>
+              <span class="spinner" id="search-spinner" style="display: none;"></span>
+            </button>
+          </div>
+
+          <div class="search-meta" id="search-meta-bar" style="display: none;">
+            <span id="search-stats-text">Found 0 results in 0ms</span>
+          </div>
+
+          <div id="search-results-list" class="results-list"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Footer -->
+    <footer class="app-footer">
+      <div>Codebase Intelligence RAG &bull; Local-First Ollama (qwen2.5:0.5b) &bull; SQLite FTS5 &bull; all-MiniLM-L6-v2</div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
