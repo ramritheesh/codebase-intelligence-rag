@@ -74,7 +74,34 @@ Enforces security validation on repository paths, preventing directory traversal
 
 ---
 
+## Installation & Setup
+
+### 1. Create and Activate a Virtual Environment
+```bash
+git clone https://github.com/ramritheesh/codebase-intelligence-rag.git
+cd codebase-intelligence-rag
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+### 2. Install Dependencies
+```bash
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Optional development test runner (`pytest`):
+```bash
+pip install -r requirements-dev.txt
+```
+
+> **Offline Embedding Cache Note:** `LocalEmbedder` (`src/retrieval/embedder.py`) loads `all-MiniLM-L6-v2` with `local_files_only=True` to guarantee zero external network calls during runtime. On a brand-new machine, pre-cache `sentence-transformers/all-MiniLM-L6-v2` in your local Hugging Face cache once before running offline or executing vector retrieval tests.
+
+---
+
 ## Quickstart: Web Application
+
+Run all commands from the repository root (`codebase-intelligence-rag/`).
 
 ### 1. Start Local Ollama
 Ensure Ollama is running with the local `qwen2.5:0.5b` model:

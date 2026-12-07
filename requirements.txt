@@ -1,22 +1,16 @@
-# Codebase Intelligence RAG - Pinned Dependencies
+# Codebase Intelligence RAG - Runtime Dependencies
 # ===================================================
+# Python stdlib (ast, sqlite3, hashlib, pathlib, re, unittest) provides
+# Python AST parsing, SQLite FTS5 indexing, and the built-in test runner.
 
-# --- Core Stage 2 Dependencies ---
-# Note: Python stdlib (ast, sqlite3, hashlib, pathlib, re, unittest) provides core AST and indexing.
-# pydantic is already available in the Python environment (v2.13.5).
-pydantic>=2.0.0
+# --- Core Models & Validation ---
+pydantic>=2.0.0,<3.0.0
 
-# --- Stage 2 Test & Dev Dependencies (Optional) ---
-# Note: Built-in unittest test harness is provided out of the box with 0 MB disk footprint.
-# pytest can be installed inside .venv when requested (~15 MB disk).
-# pytest>=7.4.0
+# --- Dense Retrieval & Local Embeddings ---
+numpy>=1.24.0,<3.0.0
+sentence-transformers>=2.2.0,<7.0.0
 
-# --- Future Stage 3 (Retrieval & Embeddings) Dependencies ---
-# sentence-transformers is already available globally (~90 MB for all-MiniLM-L6-v2)
-# rank-bm25>=0.2.2 (~50 KB)
-# chromadb>=0.4.0 (for embedded vector store)
-
-# --- Future Stage 6 (API) Dependencies ---
-# fastapi>=0.100.0
-# uvicorn>=0.23.0
-# httpx>=0.25.0 (already available globally)
+# --- FastAPI Backend & Ollama HTTP Client ---
+fastapi>=0.100.0,<1.0.0
+uvicorn>=0.23.0,<1.0.0
+httpx>=0.25.0,<1.0.0
