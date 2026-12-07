@@ -1,164 +1,239 @@
 # Codebase Intelligence RAG
 
-A local-first system that indexes software repositories, understands code structure via Abstract Syntax Trees (AST), performs hybrid retrieval (BM25 + Dense Vectors + RRF), and answers engineering questions using local Ollama inference with deterministic abstention and line-level citation verification.
+A local-first codebase search and question-answering system that parses repositories with Python ASTs, executes hybrid retrieval (SQLite FTS5 BM25 + offline dense vectors fused via Reciprocal Rank Fusion), gates unsupported queries with deterministic abstention, and verifies line-level citations on local Ollama inference.
 
-Designed for Apple Silicon (MacBook Air M2) with zero cloud dependencies, local Ollama LLM inference (`qwen2.5:0.5b`), lightweight metadata storage via SQLite FTS5, and an embedded modern Single-Page Application (SPA) served by FastAPI.
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)
+![SQLite FTS5](https://img.shields.io/badge/SQLite-FTS5%20%2B%20Vectors-003B57?logo=sqlite&logoColor=white)
+![SentenceTransformers](https://img.shields.io/badge/Embeddings-all--MiniLM--L6--v2-FF9D00)
+![Ollama](https://img.shields.io/badge/Ollama-qwen2.5%3A0.5b-111111)
+![Tests](https://img.shields.io/badge/Tests-67%20Passed-10B981)
 
 ---
 
-## Interactive Web Application Screenshots
+## Problem Statement
 
-The application includes an embedded Single-Page Application (SPA) served directly by the FastAPI backend at `http://127.0.0.1:8000`.
+Searching unfamiliar repositories with plain text grep misses conceptual relationships, while naive LLM code assistants frequently hallucinate file paths, line ranges, or nonexistent integrations (e.g., claiming a repo uses Redis or Kubernetes when it does not). This project addresses both issues by combining syntax-aware indexing, hybrid retrieval, pre-generation deterministic abstention, and post-generation claim-level citation verification—running locally without external LLM APIs.
+
+---
+
+## Key Features
+
+- **Syntax-Aware Ingestion & Secret Redaction:** Parses `.py` files via Python's stdlib `ast` module (`src/ingestion/parsers/python_ast.py`) to extract module docstrings, classes, methods, and functions with exact line numbers; falls back to overlapping 50-line windows (`overlap_lines=10`) on syntax errors or non-Python files (`src/ingestion/parsers/fallback.py`). Excludes `.gitignore` patterns, binaries, and secret filenames, and redacts matched secret tokens (`src/ingestion/secret_detector.py`).
+- **Hybrid Retrieval (BM25 + Dense Vectors + RRF):**
+  - **Keyword:** SQLite FTS5 virtual table (`porter unicode61` tokenizer) with query sanitization for dotted/underscored identifiers (`src/retrieval/keyword.py`).
+  - **Dense Vector:** Offline `SentenceTransformer` (`all-MiniLM-L6-v2`, 384-dim, L2-normalized cosine similarity) stored as BLOBs in SQLite (`src/retrieval/embedder.py`, `src/retrieval/vector.py`).
+  - **Fusion:** Reciprocal Rank Fusion (`k=60`) deduplicating chunks while preserving component rank provenance (`src/retrieval/fusion.py`).
+- **Deterministic Pre-LLM Abstention (`src/generation/abstention_detector.py`):** Evaluates query entities, indexed symbols, and retrieval confidence before calling the LLM to catch unsupported external technologies (e.g., Redis, Stripe, Kafka, Kubernetes), empty retrieval, partial evidence, and contradictory constants while preserving natural-language paraphrases via stem mapping.
+- **Prompt Anti-Injection & Claim-Level Citation Verification:** Wraps retrieved snippets as untrusted `<code_context>` blocks (`src/generation/prompt_builder.py`), redacts secret patterns in model output, and validates `[file:start-end]` citations against retrieved chunk boundaries and sentence-level claim support (`src/generation/citation_verifier.py`). Explicitly keeps `factually_verified=False` for automated LLM output to require human review.
+- **FastAPI Backend, Embedded SPA & CLI:** Provides REST endpoints (`/health`, `/status`, `/index`, `/search`, `/ask`, also mounted under `/api`), a zero-build vanilla HTML/CSS/JS UI served from `src/api/static/`, and a full CLI (`cli.py`).
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    Repo["Local Repository"] --> Scanner["Scanner (.gitignore, binary & secret filter)"]
+    Scanner --> Parsers["PythonASTParser / FallbackChunker (50L, 10L overlap)"]
+    Parsers --> DB[("SQLite DB: chunks, FTS5, 384-d BLOBs")]
+
+    Query["User Query"] --> Hybrid["HybridRetriever (RRF k=60)"]
+    DB -->|FTS5 BM25| Hybrid
+    DB -->|all-MiniLM-L6-v2 Cosine| Hybrid
+
+    Hybrid --> Abstain{"AbstentionDetector"}
+    Abstain -->|Unsupported / Insufficient| Stop["Return ABSTAINED"]
+    Abstain -->|Supported| Prompt["PromptBuilder (Untrusted XML tags)"]
+    Prompt --> Ollama["OllamaClient (qwen2.5:0.5b @ 127.0.0.1:11434)"]
+    Ollama --> Verify["Secret Redaction + CitationVerifier"]
+    Verify --> Response["GroundedAnswer + Verified Citations"]
+```
+
+---
+
+## Screenshots
+
+The embedded Single-Page Application is served directly by FastAPI at `http://127.0.0.1:8000`.
 
 ### 1. Main Dashboard & System Status
-Displays live connectivity indicators for the local Ollama daemon (`qwen2.5:0.5b`), SQLite FTS5 database, and `all-MiniLM-L6-v2` embedding engine with Metal Performance Shaders (`mps`) acceleration.
-
 ![Main Dashboard & System Status](docs/screenshots/01_dashboard_and_system_status.png)
 
 ### 2. Repository Ingestion & Syntax Indexing
-Scans local repositories, extracts functions, classes, and methods using Python AST parsing, generates dense vector embeddings, and provides real-time chunking and language telemetry.
-
 ![Repository Ingestion & Indexing](docs/screenshots/02_repository_indexing.png)
 
 ### 3. Hybrid Code Search (BM25 + Dense Vectors + RRF)
-Combines SQLite FTS5 keyword matching and MiniLM semantic search via Reciprocal Rank Fusion ($k=60$). Results display syntax-aware chunk boundaries, relevance scores, and copyable code blocks.
-
 ![Hybrid Code Search](docs/screenshots/03_hybrid_code_search.png)
 
 ### 4. Grounded Q&A with Verified Citations
-Answers codebase questions strictly grounded in retrieved evidence using local Ollama (`qwen2.5:0.5b`). Features line-level verified citations, claim support validation, and a prominent factual accuracy disclaimer.
-
 ![Grounded Q&A with Verified Citations](docs/screenshots/04_grounded_rag_answer.png)
 
 ### 5. Citation Details & Retrieved Evidence Drawer
-Allows engineers to expand and inspect the exact candidate code chunks and similarity scores passed into the model prompt for complete transparency and auditability.
-
 ![Citation Details & Retrieved Evidence](docs/screenshots/05_citation_details_and_evidence.png)
 
 ### 6. Deterministic Abstention Gating
-Prevents hallucinations by detecting questions asking about external technologies or unsupported symbols (e.g., Kubernetes, Helm, Redis) before invoking the LLM, returning a clear abstention explanation in sub-second latency.
-
 ![Deterministic Abstention Handling](docs/screenshots/06_abstention_handling.png)
 
 ### 7. Security & Path Traversal Prevention
-Enforces security validation on repository paths, preventing directory traversal attacks and rejecting sensitive system locations (`/etc`, `/System`, root `/`).
-
 ![Security & Path Traversal Prevention](docs/screenshots/07_security_error_handling.png)
 
 ---
 
-## Architecture Highlights
+## Technology Stack
 
-1. **Deterministic Relevance & Abstention Engine:**
-   - Evaluates query entities, indexed symbols, and retrieval confidence to detect unsupported questions before invoking the LLM.
-   - Preserves natural-language paraphrases through morphological stemming while catching external unindexed technologies (e.g., Redis, Stripe, Kafka).
-   - Detects partial evidence, unanswerable queries, and contradictory code assertions.
-   - Achieves 100% abstention recall with zero missed abstentions on unsupported queries.
-
-2. **Claim-Level Citation Verification:**
-   - Validates that every citation refers to an authentic indexed chunk within legitimate line boundaries.
-   - Verifies claim-level support: checks that the claim sentence citing a code chunk actually discusses entities and operations substantiated by that chunk.
-   - Rejects malformed ranges (negative/inverted lines), fabricated files, and out-of-bounds line numbers.
-   - Safely clamps partially overlapping citation windows to substantiated chunk lines.
-   - Explicitly decouples `citations_verified` (structural/lexical confirmation) from `factually_verified` (always False for automated LLM output; requires human review).
-
-3. **Hybrid Retrieval Layer:**
-   - **Keyword (BM25):** SQLite FTS5 embedded search with porter stemmer.
-   - **Dense Vector:** Offline SentenceTransformer (`all-MiniLM-L6-v2`) with L2-normalized cosine similarity.
-   - **Hybrid Fusion:** Reciprocal Rank Fusion ($k=60$) deduplicating candidates while preserving component rank provenance.
-
-4. **FastAPI Backend & Embedded SPA:**
-   - Modular REST API endpoints (`/health`, `/status`, `/index`, `/search`, `/ask`) with validated Pydantic schemas.
-   - Zero-dependency client-side architecture (pure HTML5, CSS3, vanilla JS) with no `npm` or node build tool overhead.
-   - Fully local execution: bound to loopback `127.0.0.1` by default.
+| Layer | Technology | Role |
+|---|---|---|
+| Language | Python 3.10+ (tested on 3.13.4; CI on 3.11) | Core runtime, stdlib `ast`, `sqlite3`, `unittest` |
+| API & Schemas | FastAPI, Uvicorn, Pydantic v2 | REST endpoints, lifespan-free app factory, validation |
+| Retrieval | SQLite FTS5, `sentence-transformers` (`all-MiniLM-L6-v2`), NumPy | Lexical BM25, dense cosine search, RRF fusion |
+| LLM Inference | `httpx`, local Ollama (`qwen2.5:0.5b`) | Local completion client (`temperature=0.0`, `seed=42`) |
+| Frontend | HTML5, CSS3, Vanilla JavaScript | Embedded SPA served from `src/api/static/` |
+| CI | GitHub Actions (`.github/workflows/ci.yml`) | `pip check`, HF cache warm-up, 67 `unittest` tests, CLI check |
 
 ---
 
-## Installation & Setup
+## Project Structure
 
-### 1. Create and Activate a Virtual Environment
+```text
+codebase-intelligence-rag/
+├── .github/workflows/ci.yml   # Python 3.11 CI pipeline
+├── cli.py                     # CLI: index, status, chunks, query, ask, benchmark
+├── evaluation/                # Retrieval, answer, and performance benchmarks
+├── src/
+│   ├── api/                   # FastAPI app, routes, Pydantic schemas, embedded SPA
+│   ├── generation/            # AbstentionDetector, PromptBuilder, OllamaClient, CitationVerifier
+│   ├── indexing/              # SQLite + FTS5 MetadataDB and IndexManager
+│   ├── ingestion/             # Scanner, secret detector, Python AST & fallback parsers
+│   └── retrieval/             # LocalEmbedder, KeywordRetriever, VectorRetriever, RRF, HybridRetriever
+├── tests/                     # 67 unit, integration, API, and benchmark tests + fixture repo
+├── pyproject.toml             # Runtime dependencies + optional extras (dev, advanced-parsers, retrieval-extras)
+├── requirements.txt           # Runtime dependencies
+└── requirements-dev.txt       # Development dependencies (pytest)
+```
+
+---
+
+## Prerequisites & Installation
+
+- Python `3.10+`
+- [Ollama](https://ollama.com/) installed locally with `qwen2.5:0.5b` pulled (required only for `/ask` and CLI `ask` LLM generation; search and indexing run without Ollama)
+
+Run all commands from the repository root (`codebase-intelligence-rag/`):
+
 ```bash
 git clone https://github.com/ramritheesh/codebase-intelligence-rag.git
 cd codebase-intelligence-rag
+
 python3 -m venv .venv
 source .venv/bin/activate
-```
 
-### 2. Install Dependencies
-```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
 Optional development test runner (`pytest`):
+
 ```bash
 pip install -r requirements-dev.txt
 ```
 
-> **Offline Embedding Cache Note:** `LocalEmbedder` (`src/retrieval/embedder.py`) loads `all-MiniLM-L6-v2` with `local_files_only=True` to guarantee zero external network calls during runtime. On a brand-new machine, pre-cache `sentence-transformers/all-MiniLM-L6-v2` in your local Hugging Face cache once before running offline or executing vector retrieval tests.
+> **Offline Embedding Cache Note:** `LocalEmbedder` (`src/retrieval/embedder.py`) loads `all-MiniLM-L6-v2` with `local_files_only=True` so runtime execution makes zero external network calls. On a fresh machine, pre-cache the model once before running offline:
+> ```bash
+> python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+> ```
 
 ---
 
-## Quickstart: Web Application
+## Running the Application
 
-Run all commands from the repository root (`codebase-intelligence-rag/`).
+### Web Application & API
+1. Start Ollama (if using `/ask`):
+   ```bash
+   ollama serve
+   ```
+2. Launch the FastAPI server from the repository root:
+   ```bash
+   python3 -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000
+   ```
+3. Open `http://127.0.0.1:8000` (SPA) or `http://127.0.0.1:8000/docs` (Swagger UI).
 
-### 1. Start Local Ollama
-Ensure Ollama is running with the local `qwen2.5:0.5b` model:
+### API Endpoints
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/health` | Check Ollama, SQLite FTS5, and embedder readiness |
+| `GET` | `/status` | Return indexed file/chunk counts and language breakdown |
+| `POST` | `/index` | Index a local directory (rejects root `/` and sensitive OS prefixes via `BLOCKED_PATH_PREFIXES`) |
+| `POST` | `/search` | Query indexed chunks (`mode`: `keyword`, `vector`, or `hybrid`) |
+| `POST` | `/ask` | Run retrieval, abstention gating, Ollama generation, and citation verification |
+
+*Example search request:*
 ```bash
-ollama serve
+curl -X POST http://127.0.0.1:8000/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "TokenValidator", "mode": "hybrid", "top_k": 5}'
 ```
 
-### 2. Launch FastAPI Server
+### CLI Usage
+
 ```bash
-python3 -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000
-```
-
-Open `http://127.0.0.1:8000` in your web browser. Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
-
----
-
-## CLI Usage
-
-### 1. Index a repository
-```bash
+# Index a local repository
 python3 cli.py index /path/to/repository --db-path /path/to/index.db
-```
 
-### 2. Inspect repository and vector status
-```bash
+# Check index status
 python3 cli.py status --db-path /path/to/index.db
-```
 
-### 3. Search code chunks
-```bash
+# Search chunks (keyword | vector | hybrid)
 python3 cli.py query "Where is password hashing implemented" --db-path /path/to/index.db --method hybrid --top-k 5
-```
 
-### 4. Ask questions with local Ollama
-```bash
+# Ask a grounded question (requires running Ollama)
 python3 cli.py ask "How are user passwords securely hashed and salted?" --db-path /path/to/index.db --model qwen2.5:0.5b --top-k 3
 ```
 
-### 5. Run Evaluation Benchmarks
-- **Comparative Retrieval Benchmark:**
-  ```bash
-  python3 cli.py benchmark --type retrieval
-  ```
-- **Practical Performance & Storage Benchmark:**
-  ```bash
-  python3 cli.py benchmark --type performance
-  ```
-- **Grounded Answer Quality Benchmark:**
-  ```bash
-  python3 cli.py benchmark --type answer
-  ```
-
 ---
 
-## Automated Test Suite
+## Testing & Evaluation
 
-Run all 67 unit, integration, benchmark, and API tests:
+### Automated Test Suite
+Verified in a clean virtual environment installed from `requirements.txt`:
+
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+- **Observed Result:** **67 tests ran, 67 passed (`OK`)** covering AST/fallback parsing, secret detection, FTS5 keyword search, dense vector retrieval, RRF fusion, abstention logic, citation verification, FastAPI routes, and pipeline integration.
+- Note: API tests mock Ollama via `MockOllamaClientForAPI`; live Ollama generation is not exercised in automated CI. GitHub Actions CI (`Python CI (Tests & Dependency Check)`) passes on `main`.
+
+### Evaluation Benchmarks
+Run from the repository root against the synthetic 6-file fixture repository (`tests/fixtures/benchmark_repo`, 34 chunks, 15 queries):
+
+```bash
+python3 cli.py benchmark --type retrieval
+python3 cli.py benchmark --type performance
+python3 cli.py benchmark --type answer
+```
+
+**Observed Comparative Retrieval Benchmark (`cli.py benchmark --type retrieval`, Top-5 cutoff, 12 positive + 3 negative queries; latencies reflect single-run local CPU timings):**
+
+| Retrieval Method | Hit@1 | Hit@3 | Hit@5 | MRR | Avg Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| Keyword (FTS5 BM25) | 0.8333 | 1.0000 | 1.0000 | 0.9167 | 0.59 |
+| Dense Vector (`all-MiniLM-L6-v2`) | 0.7500 | 0.9167 | 1.0000 | 0.8403 | 6.28 |
+| Hybrid (RRF, `k=60`) | 0.8333 | 1.0000 | 1.0000 | 0.9028 | 6.57 |
+
+---
+
+## Limitations & Known Issues
+
+- **Working Directory Requirement:** `src/api/app.py` invokes `create_app()` at module import time using relative `"data/metadata.db"`, so importing or launching the app requires a writable current working directory (repository root).
+- **Syntax Support Scope:** Only Python files receive AST-level symbol extraction; other languages use the line-window `FallbackChunker`.
+- **Small Local Model Constraints:** Configured for local `qwen2.5:0.5b` inference (`temperature=0.0`), which trades synthesis richness for low local resource usage; `factually_verified` is always set to `False` so engineers review cited snippets directly.
+- **Optional Extras:** `pyproject.toml` reserves `advanced-parsers` (`tree-sitter`) and `retrieval-extras` (`rank-bm25`, `chromadb`) for planned future extensions; they are not imported in the current runtime.
+- **License:** No `LICENSE` file is currently present in the repository.
+
+---
+
+## Author
+
+**Ram Ritheesh**
+- GitHub: [github.com/ramritheesh](https://github.com/ramritheesh)
+- LinkedIn: [linkedin.com/in/k-v-ram-ritheesh-068122300](https://www.linkedin.com/in/k-v-ram-ritheesh-068122300/)
